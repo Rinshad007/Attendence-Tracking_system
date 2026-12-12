@@ -1,263 +1,157 @@
-import cv2
-import os
-import numpy as np
-import face_recognition as fr
-import requests
-from threading import Thread
-from time_speak import can_speak
-from speech import speak
+"""Recognize registered faces and mark attendance. Press Q to stop."""
+import argparse
+from datetime import date
+from pathlib import Path
 import time
 
-path='Images'
+import cv2
+import face_recognition as fr
+import numpy as np
+import requests
 
-my_list=os.listdir(path)
-
-my_list
-
-imgs=[]
-
-classnames=[]
 API_URL = "http://127.0.0.1:8000"
-
-try:
-    response = requests.get(
-        f"{API_URL}/employees/",
-        timeout=5
-    )
-    response.raise_for_status()
-
-    employees = response.json()
-
-except requests.RequestException as e:
-    print("Unable to connect to Attendance API:", e)
-    exit()
+IMAGE_DIR = Path(__file__).resolve().parent / "Images"
+MATCH_TOLERANCE = 0.55  # Smaller values require a closer face match.
 
 
-
-employee_ids = {}
-
-for employee in employees:
-    employee_ids[employee["name"].lower()] = employee["id"]
-
-print(employee_ids)
-
-
-print("Employee records loaded:", employee_ids)
-
-
-
-for img in my_list:
-    path1 = os.path.join(path, img)
-
-    image_read = cv2.imread(path1)
-
-    if image_read is None:
-        print(f"Cannot read {path1}")
-        continue
-
-    imgs.append(image_read)
-    classnames.append(os.path.splitext(img)[0])
-
-print("Images found:", my_list)
-print("Class names:", classnames)
-print("Images loaded:", len(imgs))
-
-def face_encoding(images,names):
-    encode_list = []
-    valid_names=[]
-
-    for img,name in zip(images,names):
-        img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-
-        face_locations = fr.face_locations(img_rgb)
-        encodings = fr.face_encodings(img_rgb, face_locations)
-
-        if encodings:
-            encode_list.append(encodings[0])
-            valid_names.append(name)
-        else:
-            print("Warning: No face found in an image.")
-
-    return encode_list,valid_names
-
-
-
-known_faces,classnames=face_encoding(imgs,classnames)
-
-known_faces
-
-print("Known faces:", len(known_faces))
-print("Class names after encoding:", classnames)
-
-
-
-print(classnames)
-print(len(known_faces))
-
-
-
-# -----------------------------
-# Camera
-# -----------------------------
-cap = cv2.VideoCapture(0)
-
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-
-
-last_unknown = False
-unknown_start = None
-UNKNOWN_DELAY = 2 
-last_seen = {}
-
-while True:
-
-    success, img = cap.read()
-
-    if not success:
-        print("Unable to read camera.")
-        break
-    small_img=cv2.resize(img,(0,0),fx=0.25, fy=0.25)
-    img_rgb = cv2.cvtColor(small_img, cv2.COLOR_BGR2RGB)
-
-    face_locations = fr.face_locations(img_rgb)
-    print("Faces detected:", len(face_locations))
-    face_encodings = fr.face_encodings(img_rgb, face_locations)
-
-    unknown_found = False
-
-    for enc_face, face_loc in zip(face_encodings, face_locations):
-
-        y1,x2,y2,x1=face_loc
-
-        y1*=4
-        x2*=4 
-        y2*=4
-        x1*=4
-
-        matches = fr.compare_faces(
-            known_faces,
-            enc_face,
-            tolerance=0.55
-        )
-
-        face_distance = fr.face_distance(
-            known_faces,
-            enc_face
-        )
-        if len(face_distance)==0:
+def load_known_faces(employees):
+    """Convert each employee photo into a face encoding (a list of numbers)."""
+    known_faces = []
+    known_employees = []
+    for employee in employees:
+        image_path = employee.get("image_path")
+        if not image_path:
+            print(f"Skipping {employee['name']}: no registered photo.")
             continue
-        match_index = np.argmin(face_distance)
+        filename = Path(image_path.replace("\\", "/")).name
+        photo = cv2.imread(str(IMAGE_DIR / filename))
+        if photo is None:
+            print(f"Skipping {employee['name']}: photo could not be read.")
+            continue
 
-        print("Matches:", matches)
-        print("Match index:", match_index)
+        rgb = cv2.cvtColor(photo, cv2.COLOR_BGR2RGB)
+        locations = fr.face_locations(rgb)
+        if len(locations) != 1:
+            print(f"Skipping {employee['name']}: photo must contain exactly one face.")
+            continue
+        encodings = fr.face_encodings(rgb, locations)
+        if encodings:
+            known_faces.append(encodings[0])
+            # Keep the database ID with the encoding, even if names are equal.
+            known_employees.append(employee)
+    return known_faces, known_employees
 
-        if matches[match_index] and face_distance[match_index]<0.55:
 
-            name = classnames[match_index]
-            
+def find_employee(encoding, known_faces, employees):
+    """Choose the closest registered face, only if it is close enough."""
+    if not known_faces:
+        return None
+    distances = fr.face_distance(known_faces, encoding)
+    best_match = int(np.argmin(distances))
+    if distances[best_match] <= MATCH_TOLERANCE:
+        return employees[best_match]
+    return None
 
-            
-            color = (0,255,0)
-            message = name
-            
 
-            if name not in last_seen or time.time() - last_seen[name] > 5:
-
-                last_seen[name] = time.time()
-
-                employee_id = employee_ids.get(name.lower())
-
-                if employee_id is None:
-                    print(f"Employee ID not found for {name}")
-                    continue
-
-                try:
-                    response = requests.post(
-                        f"{API_URL}/attendance/check-in",
-                        json={"employee_id": employee_id},
-                        timeout=5
-                    )
-
-                    if response.status_code == 200:
-
-                        message = f"Attendance Marked : {name}"
-                        color = (0, 255, 0)
-
-                        if can_speak(name):
-                            speak(f"Good morning {name}. Your attendance has been marked successfully.")
-
-                    elif response.status_code == 409:
-
-                        message = f"Already Marked : {name}"
-                        color = (0, 255, 255)
-
-                        if can_speak(name):
-                            speak(f"Welcome back {name}. Your attendance has already been marked.")
-
-                    else:
-
-                        message = "Attendance Error"
-                        color = (0, 0, 255)
-
-                except requests.exceptions.RequestException as e:
-
-                    print(e)
-                    message = "API Connection Error"
-                    color = (0, 0, 255)
-                                
-
-                last_unknown = False
-                unknown_start=None
-
-        else:
-
-            unknown_found = True
-
-            message = "Unknown Face"
-            color = (0, 0, 255)
-
-        cv2.rectangle(
-            img,
-            (x1, y1),
-            (x2, y2),
-            color,
-            2
+def mark_attendance(employee_id, action):
+    """Ask the API to save check-in or check-out; return success and a message."""
+    try:
+        response = requests.post(
+            f"{API_URL}/attendance/{action}",
+            json={"employee_id": employee_id}, timeout=5,
         )
-
-        cv2.putText(
-            img,
-            message,
-            (x1, y1 - 10),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1,
-            color,
-            2
+        if response.status_code == 200:
+            return True, "Checked in" if action == "check-in" else "Checked out"
+        message = response.json().get("detail", "Attendance could not be saved")
+        already_done = message in (
+            "Attendance already marked today", "Employee has already checked out"
         )
+        return already_done, str(message)
+    except (requests.RequestException, ValueError):
+        return False, "Cannot reach the API. Check that the backend is running."
 
-    if unknown_found:
 
-        if unknown_start is None:
-            unknown_start = time.time()
+def main(action="check-in"):
+    try:
+        response = requests.get(f"{API_URL}/employees/", timeout=5)
+        response.raise_for_status()
+        known_faces, employees = load_known_faces(response.json())
+    except (requests.RequestException, ValueError) as error:
+        print("Could not load employees. Start the backend first:", error)
+        return
 
-        elif time.time() - unknown_start >= UNKNOWN_DELAY:
+    if not known_faces:
+        print("No usable faces found. Register an employee on the Employees page first.")
+        return
 
-            if can_speak("unknown"):
-                    speak("Unknown person detected.")
-            
+    # Speech is optional: recognition still works if audio is unavailable.
+    try:
+        from speech import speak
+    except Exception:
+        speak = print
 
-            unknown_start = time.time()
+    print(f"Loaded {len(known_faces)} faces. Mode: {action}. Press Q to stop.")
+    print("After registering more employees, restart this script to load their photos.")
+    camera = cv2.VideoCapture(0)
+    completed = {}
+    last_attempt = {}
+    current_day = date.today()
+    try:
+        if not camera.isOpened():
+            print("Unable to open camera. Close the registration window first.")
+            return
+        while True:
+            success, frame = camera.read()
+            if not success:
+                print("Unable to read camera.")
+                break
+            if date.today() != current_day:
+                completed.clear()
+                last_attempt.clear()
+                current_day = date.today()
 
-    else:
-        unknown_start = None
+            # A smaller frame makes face detection faster on a normal laptop.
+            small = cv2.resize(frame, (0, 0), fx=0.25, fy=0.25)
+            rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+            locations = fr.face_locations(rgb)
+            encodings = fr.face_encodings(rgb, locations)
 
-    cv2.imshow("Attendance System", img)
+            for encoding, (top, right, bottom, left) in zip(encodings, locations):
+                employee = find_employee(encoding, known_faces, employees)
+                message, color = "Unknown face", (0, 0, 255)
+                if employee is not None:
+                    employee_id = employee["id"]
+                    message, color = employee["name"], (0, 255, 0)
+                    now = time.monotonic()
+                    if employee_id in completed:
+                        message = f"{employee['name']}: {completed[employee_id]}"
+                    elif now - last_attempt.get(employee_id, float("-inf")) >= 5:
+                        last_attempt[employee_id] = now
+                        saved, result = mark_attendance(employee_id, action)
+                        message = f"{employee['name']}: {result}"
+                        print(message)
+                        if saved:
+                            completed[employee_id] = result
+                            speak(message)
+                        else:
+                            color = (0, 165, 255)
 
-    key = cv2.waitKey(1) & 0xFF
+                # Scale the detected face position back to the original frame.
+                top, right, bottom, left = top * 4, right * 4, bottom * 4, left * 4
+                cv2.rectangle(frame, (left, top), (right, bottom), color, 2)
+                cv2.putText(frame, message, (left, max(25, top - 10)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
-    if key == ord("q"):
-        break
-    
+            cv2.imshow(f"Attendance - {action} | Q to stop", frame)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+    finally:
+        camera.release()
+        cv2.destroyAllWindows()
 
-cap.release()
-cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-out", action="store_true", help="Mark check-out instead of check-in")
+    args = parser.parse_args()
+    main("check-out" if args.check_out else "check-in")

@@ -1,9 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_db
 from app.schemas.employee import EmployeeCreate, EmployeeResponse
 from app.crud import employee as employee_crud
+from app.schemas.face import FaceRegisterRequest
+from app.services.face_service import capture_face
 
 
 router = APIRouter(
@@ -59,9 +62,39 @@ def delete_employee(
     employee_id: int,
     db: Session = Depends(get_db)
 ):
-    deleted_employee = employee_crud.delete_employee(db, employee_id)
+    try:
+        deleted_employee = employee_crud.delete_employee(db, employee_id)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This employee has attendance records and cannot be deleted."
+        )
 
     if deleted_employee is None:
         raise HTTPException(status_code=404, detail="Employee not found")
 
     return {"message": "Employee deleted successfully"}
+
+
+@router.post("/register-face")
+def register_face(
+    data: FaceRegisterRequest,
+    db: Session = Depends(get_db)
+):
+    success, result = capture_face(data.name)
+
+    if not success:
+        raise HTTPException(status_code=400, detail=result)
+
+    employee = EmployeeCreate(
+        name=data.name,
+        image_path=result
+    )
+
+    created_employee = employee_crud.create_employee(db, employee)
+
+    return {
+        "message": "Employee registered successfully",
+        "employee": created_employee
+    }
